@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import uuid
+from dataclasses import replace
 
 import pytest
 
@@ -344,6 +346,62 @@ def test_repeated_tick_does_not_double_archive(store, clock):
     assert sampler.snapshot()["totals"]["traces_archived"] == 1
 
 
+def test_uint64_span_is_archived_and_slot_released(store, clock):
+    """2**63 and 2**63+1 nanoseconds must not make the archive write fail."""
+
+    sampler = make_sampler(store, clock, capacity=1)
+    tid = trace_id()
+    big = span(tid, "late failure", error=True)
+    big = replace(
+        big,
+        start_time_ns="9223372036854775808",
+        end_time_ns="9223372036854775809",
+        duration_ns="1",
+    )
+    sampler.ingest([big])
+    clock.advance(2.0)
+    sampler.tick()
+
+    assert store.count() == 1
+    assert sampler.snapshot()["totals"]["traces_write_failed"] == 0
+    assert sampler.snapshot()["slotsUsed"] == 0  # released only after commit
+    archived = store.get_trace(tid)
+    assert archived["min_start_ns"] == 9223372036854775808
+    assert archived["max_end_ns"] == 9223372036854775809
+    assert archived["duration_ns"] == 1
+    assert archived["spans"][0]["duration_ns"] == 1
+
+    # The freed slot admits a new trace immediately.
+    assert sampler.ingest([span(trace_id())]).accepted == 1
+
+
+def test_failed_uint64_write_rolls_back_and_retries_whole_trace(store, clock):
+    failing = FailingStore(store.path)
+    try:
+        sampler = make_sampler(failing, clock, capacity=1)
+        tid = trace_id()
+        big = replace(
+            span(tid, "pay", error=True),
+            start_time_ns="9223372036854775808",
+            end_time_ns="9223372036854775809",
+            duration_ns="1",
+        )
+        sampler.ingest([span(tid, "root"), big])
+        clock.advance(2.0)
+        sampler.tick()
+        assert failing.attempts == 1
+        assert store.get_trace(tid) is None  # whole trace rolled back
+        assert sampler.snapshot()["slotsUsed"] == 1
+
+        failing.fail = False
+        clock.advance(60)
+        sampler.tick()
+        assert store.get_trace(tid)["span_count"] == 2
+        assert sampler.snapshot()["slotsUsed"] == 0
+    finally:
+        failing.close()
+
+
 def test_closed_trace_memory_expires(store, clock, monkeypatch):
     from app import sampler as sampler_mod
 
@@ -358,3 +416,80 @@ def test_closed_trace_memory_expires(store, clock, monkeypatch):
     # After the retention horizon the id is forgotten; a reused id can open a
     # fresh window (OTLP trace ids are expected to be unique).
     assert sampler.ingest([span(old)]).accepted == 1
+
+
+LEGACY_SCHEMA = """
+CREATE TABLE archived_traces (
+    trace_id TEXT PRIMARY KEY, first_seen_ns INTEGER NOT NULL,
+    last_span_ns INTEGER NOT NULL, archived_at_ns INTEGER NOT NULL,
+    span_count INTEGER NOT NULL, error_count INTEGER NOT NULL,
+    root_name TEXT, root_span_id TEXT, service_names TEXT NOT NULL DEFAULT '[]',
+    min_start_ns INTEGER, max_end_ns INTEGER, duration_ns INTEGER);
+CREATE TABLE archived_spans (
+    trace_id TEXT NOT NULL, span_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    parent_span_id TEXT, name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'UNSPECIFIED', status_code TEXT NOT NULL DEFAULT 'UNSET',
+    status_message TEXT NOT NULL DEFAULT '', service_name TEXT,
+    start_time_ns INTEGER, end_time_ns INTEGER, duration_ns INTEGER,
+    event_count INTEGER NOT NULL DEFAULT 0, link_count INTEGER NOT NULL DEFAULT 0,
+    attributes_json TEXT NOT NULL DEFAULT '{}', resource_json TEXT NOT NULL DEFAULT '{}',
+    scope_json TEXT NOT NULL DEFAULT '{}', raw_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (trace_id, span_id),
+    FOREIGN KEY (trace_id) REFERENCES archived_traces(trace_id) ON DELETE CASCADE);
+CREATE INDEX idx_archived_traces_archived_at ON archived_traces (archived_at_ns DESC);
+CREATE INDEX idx_archived_spans_trace ON archived_spans (trace_id, seq);
+"""
+
+
+def test_existing_volume_is_migrated_and_old_and_new_traces_are_queryable(tmp_path):
+    db = str(tmp_path / "traces.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(LEGACY_SCHEMA)
+    conn.execute(
+        "INSERT INTO archived_traces VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "a" * 32, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000,
+            1_700_000_000_000_000_000, 1, 1, "legacy", "b" * 16, '["legacy"]',
+            1_700_000_000_000_000_000, 1_700_000_000_500_000_000, 500_000_000,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO archived_spans (trace_id, span_id, seq, name, kind, status_code,"
+        " start_time_ns, end_time_ns, duration_ns) VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            "a" * 32, "b" * 16, 0, "legacy", "SERVER", "ERROR",
+            1_700_000_000_000_000_000, 1_700_000_000_500_000_000, 500_000_000,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    store = ArchiveStore(db)
+    try:
+        legacy = store.get_trace("a" * 32)
+        assert legacy["min_start_ns"] == 1_700_000_000_000_000_000
+        assert legacy["duration_ns"] == 500_000_000
+        assert legacy["spans"][0]["duration_ns"] == 500_000_000
+
+        new_id = "c" * 32
+        new_span = replace(
+            span(new_id, "new", error=True),
+            span_id="9" * 16,
+            start_time_ns="9223372036854775808",
+            end_time_ns="9223372036854775809",
+            duration_ns="1",
+        )
+        store.write_trace(new_id, [new_span])
+        assert store.get_trace(new_id)["duration_ns"] == 1
+        assert store.list_traces()[1] == 2
+    finally:
+        store.close()
+
+    # Re-opening the same volume is a no-op and both traces stay readable.
+    store = ArchiveStore(db)
+    try:
+        assert store.list_traces()[1] == 2
+        assert store.get_trace("a" * 32)["spans"][0]["name"] == "legacy"
+        assert store.get_trace("c" * 32)["min_start_ns"] == 9223372036854775808
+    finally:
+        store.close()

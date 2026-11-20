@@ -305,3 +305,149 @@ def test_invalid_span_ids_are_rejected_but_valid_ones_kept(client, clock):
     assert "invalid_span=1" in partial["errorMessage"]
     close_window(client, clock)
     assert client.app_state.store.count() == 1
+
+
+# --- uint64 timestamps ------------------------------------------------------
+
+BIG_START = 9223372036854775808  # 2**63, one past the signed 64 bit range
+BIG_END = 9223372036854775809
+
+
+def post_raw(client, spans):
+    return client.post(
+        "/v1/traces",
+        content=json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}),
+        headers={"content-type": "application/json"},
+    )
+
+
+def huge_span(trace, span, start=BIG_START, end=BIG_END, **extra):
+    payload = {
+        "traceId": trace,
+        "spanId": span,
+        "name": "late failure",
+        "startTimeUnixNano": start,
+        "endTimeUnixNano": end,
+        "status": {"code": 2, "message": "boom"},
+    }
+    payload.update(extra)
+    return payload
+
+
+def test_uint64_nanosecond_strings_are_archived_exactly(client, clock):
+    """The reported failure: end/start above 2**63 made every write attempt
+    raise, so the slot was never released."""
+
+    trace = tid(40)
+    response = post_raw(client, [huge_span(trace, sid(1), start=str(BIG_START), end=str(BIG_END))])
+    assert response.status_code == 200
+    assert response.json() == {}
+    assert client.get("/api/status").json()["pendingTraces"] == []
+
+    close_window(client, clock)
+    status = client.get("/api/status").json()
+    assert status["archivedTraces"] == 1
+    assert status["pendingTraces"] == []
+    assert status["slotsUsed"] == 0
+
+    body = client.get(f"/api/traces/{trace}").json()
+    assert body["min_start_ns"] == BIG_START
+    assert body["max_end_ns"] == BIG_END
+    assert body["duration_ns"] == 1
+    span = body["spans"][0]
+    assert span["start_time_ns"] == BIG_START
+    assert span["end_time_ns"] == BIG_END
+    assert span["duration_ns"] == 1
+    # Same field names and JSON types as the previous release.
+    assert isinstance(body["min_start_ns"], int)
+    assert isinstance(span["start_time_ns"], int)
+
+    detail = client.get(f"/traces/{trace}")
+    assert detail.status_code == 200
+    assert str(BIG_START) in detail.text
+    assert str(BIG_END) in detail.text
+    assert "1 ns" in detail.text
+
+
+def test_uint64_nanosecond_json_integers_are_archived_exactly(client, clock):
+    trace = tid(41)
+    # Python's json module writes these as bare integers, not strings.
+    response = post_raw(client, [huge_span(trace, sid(1))])
+    assert response.status_code == 200
+    assert response.json() == {}
+    close_window(client, clock)
+
+    body = client.get(f"/api/traces/{trace}").json()
+    assert body["spans"][0]["start_time_ns"] == BIG_START
+    assert body["spans"][0]["duration_ns"] == 1
+
+
+def test_uint64_max_and_missing_times_are_supported(client, clock):
+    max_ns = (1 << 64) - 1
+    as_int, as_text, no_times = tid(42), tid(43), tid(44)
+    response = post_raw(
+        client,
+        [
+            huge_span(as_int, sid(1), start=max_ns - 1, end=max_ns),
+            huge_span(as_text, sid(2), start=str(max_ns - 1), end=str(max_ns)),
+            {
+                "traceId": no_times,
+                "spanId": sid(3),
+                "name": "no times",
+                "status": {"code": 2},
+            },
+        ],
+    )
+    assert response.json() == {}
+    close_window(client, clock)
+
+    for trace in (as_int, as_text):
+        body = client.get(f"/api/traces/{trace}").json()
+        assert body["min_start_ns"] == max_ns - 1
+        assert body["max_end_ns"] == max_ns
+        assert body["duration_ns"] == 1
+
+    missing = client.get(f"/api/traces/{no_times}").json()
+    assert missing["spans"][0]["start_time_ns"] is None
+    assert missing["spans"][0]["duration_ns"] is None
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (BIG_END, BIG_START),  # end before start
+        (str(BIG_END), str(BIG_START)),
+        (-1, "5"),  # negative
+        ("1.5", "5"),  # fractional string
+        (1.5, 5.0),  # fractional JSON number
+        (1e18, 1e18),  # float timestamps cannot be exact
+        ("18446744073709551616", "18446744073709551616"),  # > uint64
+        ("soon", "5"),  # not a number
+        (True, 5),  # boolean
+    ],
+)
+def test_span_with_invalid_times_is_rejected_without_poisoning_batch(client, clock, start, end):
+    bad_trace, good_trace = tid(50), tid(51)
+    response = post_raw(
+        client,
+        [
+            huge_span(bad_trace, sid(1), start=start, end=end),
+            huge_span(good_trace, sid(2), start=str(BIG_START), end=str(BIG_END)),
+        ],
+    )
+    assert response.status_code == 200
+    partial = response.json()["partialSuccess"]
+    assert partial["rejectedSpans"] == 1
+    assert partial["acceptedSpans"] == 1
+    assert "invalid_span=1" in partial["errorMessage"]
+
+    # The invalid span never opened a sampling window.
+    status = client.get("/api/status").json()
+    assert status["slotsUsed"] == 1
+    assert [t["traceId"] for t in status["activeTraces"]] == [good_trace]
+
+    close_window(client, clock)
+    assert client.app_state.store.count() == 1
+    assert client.get(f"/api/traces/{bad_trace}").status_code == 404
+    archived = client.get(f"/api/traces/{good_trace}").json()
+    assert archived["span_count"] == 1

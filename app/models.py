@@ -18,9 +18,11 @@ class SpanRecord:
     status_code: str
     status_message: str
     is_error: bool
+    # Exact decimal strings: OTLP timestamps and durations are uint64 and do
+    # not always fit in a signed 64 bit integer.
     start_time_ns: Optional[str]
     end_time_ns: Optional[str]
-    duration_ns: Optional[int]
+    duration_ns: Optional[str]
     service_name: Optional[str]
     event_count: int
     link_count: int

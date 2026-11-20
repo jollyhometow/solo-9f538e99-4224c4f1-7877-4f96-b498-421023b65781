@@ -14,6 +14,12 @@ from .models import SpanRecord
 
 _HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
+_DECIMAL = re.compile(r"^[0-9]+$")
+
+# OTLP timestamps are uint64 nanoseconds.  The upper half of that range does
+# not fit in a signed 64 bit integer, so values are kept as exact decimal
+# strings end to end and never widened to a float.
+UINT64_MAX = (1 << 64) - 1
 
 _SPAN_KINDS = {
     0: "UNSPECIFIED",
@@ -55,6 +61,47 @@ def _as_int(value: Any) -> int | None:
             except ValueError:
                 return None
     return None
+
+
+def parse_timestamp_ns(value: Any) -> tuple[bool, int | None]:
+    """Decode an OTLP ``*TimeUnixNano`` field.
+
+    Returns ``(ok, nanoseconds)``.  A missing field yields ``(True, None)``:
+    absent timestamps keep their previous meaning.  ``ok`` is ``False`` when
+    the field is present but cannot be an OTLP timestamp, i.e. anything that
+    is not a uint64 number of nanoseconds.  Both decimal strings (the OTLP
+    JSON encoding for uint64) and JSON integers are accepted; the value is
+    never routed through a float, so values above ``2**63`` stay exact.
+    """
+
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            # Historically a blank string meant "no timestamp supplied".
+            return True, None
+        if not _DECIMAL.match(text):
+            return False, None
+        digits = text.lstrip("0") or "0"
+        # Bound the length before calling int(): Python refuses to convert
+        # enormous digit strings, and anything longer than 20 digits is out
+        # of uint64 range anyway.
+        if len(digits) > 20:
+            return False, None
+        number = int(digits)
+    else:
+        # Floats are deliberately not accepted: a JSON number above 2**53
+        # has already lost nanoseconds by the time it is parsed, so the
+        # value could no longer be exact.
+        return False, None
+    if number < 0 or number > UINT64_MAX:
+        return False, None
+    return True, number
 
 
 def _as_text(value: Any) -> str:
@@ -163,21 +210,30 @@ def _normalise_ids(span: dict[str, Any]) -> tuple[str, str, str | None] | None:
 def _parse_span(
     span: dict[str, Any], resource: dict, scope: dict
 ) -> SpanRecord | None:
+    """Parse one span, or return ``None`` when its ids or times are invalid."""
+
     ids = _normalise_ids(span)
     if ids is None:
         return None
     trace_id, span_id, parent_span_id = ids
+
+    start_ok, start_ns = parse_timestamp_ns(span.get("startTimeUnixNano"))
+    end_ok, end_ns = parse_timestamp_ns(span.get("endTimeUnixNano"))
+    if (
+        not start_ok
+        or not end_ok
+        or (start_ns is not None and end_ns is not None and end_ns < start_ns)
+    ):
+        # An impossible time can never be turned into an archive row; the
+        # span is reported as invalid instead of entering the sampler.
+        return None
 
     status = span.get("status")
     status = status if isinstance(status, dict) else {}
     status_code = _enum_name(status.get("code"), _STATUS_CODES, "UNSET")
     status_message = _as_text(status.get("message"))
 
-    start_ns = _as_int(span.get("startTimeUnixNano"))
-    end_ns = _as_int(span.get("endTimeUnixNano"))
-    duration = None
-    if start_ns is not None and end_ns is not None and end_ns >= start_ns:
-        duration = end_ns - start_ns
+    duration = end_ns - start_ns if start_ns is not None and end_ns is not None else None
 
     attrs = attributes_to_dict(span.get("attributes"))
     resource_attrs = attributes_to_dict(resource.get("attributes"))
@@ -197,7 +253,7 @@ def _parse_span(
         is_error=status_code == "ERROR",
         start_time_ns=str(start_ns) if start_ns is not None else None,
         end_time_ns=str(end_ns) if end_ns is not None else None,
-        duration_ns=duration,
+        duration_ns=str(duration) if duration is not None else None,
         service_name=service_name,
         event_count=len(span.get("events") or []),
         link_count=len(span.get("links") or []),

@@ -44,6 +44,30 @@ stored normally and the OTLP response reports the rejection count:
 Rejection reasons: `capacity`, `window_closed`, `span_limit`, `invalid_span`.
 A fully accepted export returns `{}` per the OTLP spec.
 
+### Timestamps
+
+OTLP timestamps are **uint64** nanoseconds, so half of the legal range is above
+`2**63` and does not fit in a signed 64 bit integer. `startTimeUnixNano` /
+`endTimeUnixNano` are accepted both as decimal strings (`"9223372036854775809"`)
+and as JSON integers, and are kept as exact decimal text from parsing through
+SQLite to the API and the detail page — no float conversion happens anywhere, so
+a value is never rounded and the duration (`end - start`) is exact.
+
+A span is counted as `invalid_span` — and never enters the sampling window —
+when a time is present but not a uint64 number of nanoseconds: negative,
+fractional or non-integer JSON numbers, non-numeric strings, values greater than
+`18446744073709551615`, or when `endTimeUnixNano < startTimeUnixNano`. Floats
+are refused because a JSON number above `2**53` has already lost nanoseconds by
+the time it is parsed. The rest of the batch is still accepted and reported
+through `partialSuccess`. A missing/blank time keeps its previous meaning
+(stored as `NULL`, no duration).
+
+Archived nanosecond columns are stored as `TEXT`; an existing volume created by
+an older release is migrated in place on startup, and old and new traces remain
+queryable from the same file with the same API. The archive API keeps its field
+names and integer types: values are converted back to Python integers (which
+are arbitrary precision) at the boundary, so no digit is lost.
+
 ### Pause / resume
 
 Archiving can be paused from the page or via `POST /api/archive/pause`. Traces
@@ -94,8 +118,8 @@ curl -s http://localhost:8000/v1/traces \
         "spanId": "0123456789abcdef",
         "name": "POST /checkout",
         "kind": 2,
-        "startTimeUnixNano": "1700000000000000000",
-        "endTimeUnixNano": "1700000000500000000",
+        "startTimeUnixNano": "9223372036854775808",
+        "endTimeUnixNano": "9223372036854775809",
         "status": {"code": 2, "message": "payment declined"}
       }]}]
     }]

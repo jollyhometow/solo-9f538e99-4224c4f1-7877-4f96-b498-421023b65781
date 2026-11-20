@@ -11,9 +11,15 @@
   <div class="card"><div class="label">Trace ID</div><div class="mono small">{{ trace.trace_id }}</div></div>
   <div class="card"><div class="label">Root operation</div><div class="value" style="font-size:15px">{{ trace.root_name or '—' }}</div>
     <div class="small muted">{{ trace.service_names|join(', ') or 'unknown service' }}</div></div>
-  <div class="card"><div class="label">Total duration</div><div class="value">{{ trace.duration_ns|duration }}</div></div>
+  <div class="card"><div class="label">Total duration</div><div class="value">{{ trace.duration_ns|duration }}</div>
+    <div class="small mono muted">{{ trace.duration_ns if trace.duration_ns is not none else '—' }} ns</div></div>
   <div class="card"><div class="label">Archived</div><div class="small mono">{{ trace.archived_at_ns|utc_time }}</div>
     <div class="small muted">first span {{ trace.min_start_ns|utc_time }}</div></div>
+</div>
+
+<div class="grid">
+  <div class="card"><div class="label">Start (exact ns)</div><div class="value mono" style="font-size:18px">{{ trace.min_start_ns if trace.min_start_ns is not none else '—' }}</div></div>
+  <div class="card"><div class="label">End (exact ns)</div><div class="value mono" style="font-size:18px">{{ trace.max_end_ns if trace.max_end_ns is not none else '—' }}</div></div>
 </div>
 
 <h2>Spans ({{ trace.spans|length }})</h2>
@@ -32,8 +38,12 @@
           <tr><th>Span ID</th><td class="mono small">{{ span.span_id }}</td></tr>
           <tr><th>Parent</th><td class="mono small">{{ span.parent_span_id or '— (root)' }}</td></tr>
           <tr><th>Status</th><td>{{ span.status_code }}{% if span.status_message %} — <span class="small">{{ span.status_message }}</span>{% endif %}</td></tr>
-          <tr><th>Start</th><td class="mono small">{{ span.start_time_ns|utc_time('%H:%M:%S.%f') }}</td></tr>
-          <tr><th>End</th><td class="mono small">{{ span.end_time_ns|utc_time('%H:%M:%S.%f') }}</td></tr>
+          <tr><th>Start</th><td class="mono small">{{ span.start_time_ns|utc_time('%H:%M:%S.%f') }}
+            <span class="muted">· {{ span.start_time_ns if span.start_time_ns is not none else '—' }} ns</span></td></tr>
+          <tr><th>End</th><td class="mono small">{{ span.end_time_ns|utc_time('%H:%M:%S.%f') }}
+            <span class="muted">· {{ span.end_time_ns if span.end_time_ns is not none else '—' }} ns</span></td></tr>
+          <tr><th>Duration</th><td class="mono small">{{ span.duration_ns|duration }}
+            <span class="muted">· {{ span.duration_ns if span.duration_ns is not none else '—' }} ns</span></td></tr>
           <tr><th>Events / Links</th><td class="mono">{{ span.event_count }} / {{ span.link_count }}</td></tr>
         </tbody>
       </table>

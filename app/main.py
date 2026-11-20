@@ -50,7 +50,7 @@ def _format_duration(ns) -> str:
     if ns is None:
         return "—"
     try:
-        ns = int(ns)
+        ns = int(str(ns), 10)
     except (TypeError, ValueError):
         return "—"
     if ns < 1_000:
@@ -59,20 +59,41 @@ def _format_duration(ns) -> str:
         return f"{ns / 1_000:.1f} µs"
     if ns < 1_000_000_000:
         return f"{ns / 1_000_000:.2f} ms"
-    return f"{ns / 1_000_000_000:.3f} s"
+    # Integer arithmetic: a uint64 nanosecond value does not survive the
+    # float conversion that f"{ns / 1e9:.3f}" would perform.
+    seconds, remainder = divmod(ns, 1_000_000_000)
+    return f"{seconds}.{remainder // 1_000_000:03d} s"
 
 
 def _format_time(ns, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """Render an exact decimal nanosecond timestamp as UTC.
+
+    Division is integer-only so uint64 values beyond the point where a float
+    stops keeping nanoseconds still render the right second.
+    """
+
     if ns is None:
         return "—"
     try:
-        stamp = datetime.datetime.fromtimestamp(
-            int(ns) / 1_000_000_000, tz=datetime.timezone.utc
-        )
-    except (TypeError, ValueError, OSError, OverflowError):
+        total_ns = int(str(ns), 10)
+    except (TypeError, ValueError):
+        return "—"
+    if total_ns < 0:
+        return "—"
+    seconds, fraction_ns = divmod(total_ns, 1_000_000_000)
+    try:
+        stamp = datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc)
+    except (ValueError, OSError, OverflowError):
         return "—"
     # Only add sub-second precision when the format asks for it.
-    return stamp.strftime(fmt) + (" UTC" if "%f" not in fmt else "")
+    if "%f" in fmt:
+        text = stamp.replace(microsecond=fraction_ns // 1_000).strftime(fmt)
+        # strftime("%f") is microsecond precision; append the remaining
+        # nanosecond digits so a 1 ns span is still distinguishable.
+        if fmt.rstrip().endswith("%f"):
+            text += f"{fraction_ns % 1_000:03d}"
+        return text
+    return stamp.strftime(fmt) + " UTC"
 
 
 def _env_float(name: str, default: float) -> float:
